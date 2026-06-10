@@ -49,5 +49,5 @@ venv\Scripts\activate
 pip install -r requirements.txt
 
 cd D:\Projects\Backlog_Governance_AI_Agent
-uv run streamlit run backlog_governance_ai/main.py
+uv run streamlit run main.py
 ```

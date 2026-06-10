@@ -1,6 +1,6 @@
 from typing import List
 
-from backlog_governance_ai.process_excel import generate_manager_reports
+from process_excel import generate_manager_reports
 
 
 def print_summary(summary: dict) -> None:
@@ -13,7 +13,7 @@ def print_summary(summary: dict) -> None:
     print("========================================")
 
 def main():
-    file_path = "Book2.xlsx"  # Update with your actual file path
+    file_path = "input/Book2.xlsx"
     
 
     summaries: List[dict] = generate_manager_reports(file_path)

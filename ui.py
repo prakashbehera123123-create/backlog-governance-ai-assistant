@@ -1,10 +1,12 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import perf_counter, sleep
 from typing import Any
 
 import pandas as pd
 import streamlit as st
 
-from backlog_governance_ai.approval import (
+from approval import (
     APPROVED,
     PENDING,
     REJECTED,
@@ -12,8 +14,8 @@ from backlog_governance_ai.approval import (
     get_approval_status,
     reject_email,
 )
-from backlog_governance_ai.email_generator import EmailDraft, generate_emails
-from backlog_governance_ai.process_excel import generate_manager_reports
+from email_generator import EmailDraft, generate_email
+from process_excel import generate_manager_reports
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -59,11 +61,45 @@ def _save_uploaded_file(uploaded_file) -> Path:
     return file_path
 
 
-def _run_backlog_workflow(uploaded_file) -> tuple[list[dict[str, Any]], list[EmailDraft]]:
-    uploaded_path = _save_uploaded_file(uploaded_file)
-    summaries = generate_manager_reports(uploaded_path, reports_dir=REPORTS_DIR)
-    email_drafts = generate_emails(summaries)
-    return summaries, email_drafts
+def _generate_email_drafts(
+    summaries: list[dict[str, Any]],
+    started_at: float,
+    status,
+    progress_bar,
+    timer_placeholder,
+) -> list[EmailDraft]:
+    """Generate drafts while keeping the processing timer responsive."""
+    email_drafts: list[EmailDraft] = []
+    manager_count = len(summaries)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        for index, summary in enumerate(summaries, start=1):
+            manager_name = summary.get("service_manager", "Unassigned")
+            status.write(
+                f"4.{index} Drafting governance email for {manager_name} "
+                f"({index}/{manager_count})"
+            )
+            future = executor.submit(generate_email, summary)
+
+            while not future.done():
+                elapsed_seconds = perf_counter() - started_at
+                timer_placeholder.info(
+                    f"Processing time: {elapsed_seconds:.1f} seconds | "
+                    f"Generating email {index} of {manager_count}"
+                )
+                progress_bar.progress(
+                    55 + int(40 * (index - 1) / max(manager_count, 1)),
+                    text=f"Generating email drafts: {index}/{manager_count}",
+                )
+                sleep(0.25)
+
+            email_drafts.append(future.result())
+            progress_bar.progress(
+                55 + int(40 * index / max(manager_count, 1)),
+                text=f"Generated email drafts: {index}/{manager_count}",
+            )
+
+    return email_drafts
 
 
 def _summary_dataframe(summaries: list[dict[str, Any]]) -> pd.DataFrame:
@@ -102,7 +138,9 @@ def _render_kpi(label: str, value: Any) -> None:
     )
 
 
-def _render_sidebar(summaries: list[dict[str, Any]]) -> None:
+def _render_sidebar(
+    summaries: list[dict[str, Any]], email_drafts: list[EmailDraft]
+) -> tuple[list[dict[str, Any]], list[EmailDraft]]:
     st.sidebar.header("Upload Excel File")
     uploaded_file = st.sidebar.file_uploader(
         "ServiceNow backlog extract",
@@ -110,11 +148,86 @@ def _render_sidebar(summaries: list[dict[str, Any]]) -> None:
         label_visibility="collapsed",
     )
 
-    if uploaded_file and st.sidebar.button("Process Backlog", type="primary", use_container_width=True):
-        with st.spinner("Analyzing backlog and generating email drafts..."):
-            summaries, email_drafts = _run_backlog_workflow(uploaded_file)
-            st.session_state["manager_summaries"] = summaries
-            st.session_state["email_drafts"] = email_drafts
+    process_clicked = st.sidebar.button(
+        "Process Backlog",
+        type="primary",
+        width="stretch",
+        disabled=uploaded_file is None,
+    )
+
+    if process_clicked and uploaded_file:
+        started_at = perf_counter()
+        processing_succeeded = False
+        progress_bar = st.sidebar.progress(0, text="Preparing workbook")
+        timer_placeholder = st.sidebar.empty()
+
+        with st.sidebar.status("Starting backlog processing...", expanded=True) as status:
+            try:
+                status.write("1. Validating and saving the uploaded workbook")
+                uploaded_path = _save_uploaded_file(uploaded_file)
+                progress_bar.progress(15, text="Workbook validated and saved")
+                timer_placeholder.info(
+                    f"Processing time: {perf_counter() - started_at:.1f} seconds"
+                )
+
+                status.write("2. Analyzing ticket aging, priority, and activity")
+                summaries = generate_manager_reports(
+                    uploaded_path,
+                    reports_dir=REPORTS_DIR,
+                )
+                progress_bar.progress(50, text="Manager analysis and reports complete")
+                timer_placeholder.info(
+                    f"Processing time: {perf_counter() - started_at:.1f} seconds"
+                )
+
+                status.write(
+                    f"3. Split {sum(item['ticket_count'] for item in summaries)} "
+                    f"tickets into {len(summaries)} manager reports"
+                )
+                status.write("4. Generating governance email drafts")
+                email_drafts = _generate_email_drafts(
+                    summaries,
+                    started_at,
+                    status,
+                    progress_bar,
+                    timer_placeholder,
+                )
+
+                elapsed_seconds = perf_counter() - started_at
+                st.session_state["manager_summaries"] = summaries
+                st.session_state["email_drafts"] = email_drafts
+                st.session_state["processing_time_seconds"] = elapsed_seconds
+                st.session_state["processing_result_message"] = (
+                    f"Created {len(summaries)} manager reports and "
+                    f"{len(email_drafts)} email drafts in {elapsed_seconds:.1f} seconds."
+                )
+
+                progress_bar.progress(100, text="Backlog processing complete")
+                timer_placeholder.success(
+                    f"Completed in {elapsed_seconds:.1f} seconds"
+                )
+                status.update(
+                    label=f"Processing complete in {elapsed_seconds:.1f} seconds",
+                    state="complete",
+                    expanded=False,
+                )
+                processing_succeeded = True
+            except Exception as exc:
+                elapsed_seconds = perf_counter() - started_at
+                progress_bar.empty()
+                status.update(
+                    label=f"Processing failed after {elapsed_seconds:.1f} seconds",
+                    state="error",
+                    expanded=True,
+                )
+                st.sidebar.error(f"Unable to process the workbook: {exc}")
+
+        if processing_succeeded:
+            st.rerun()
+
+    processing_result = st.session_state.get("processing_result_message")
+    if processing_result:
+        st.sidebar.success(processing_result)
 
     st.sidebar.divider()
 
@@ -122,6 +235,9 @@ def _render_sidebar(summaries: list[dict[str, Any]]) -> None:
     st.sidebar.metric("Total Managers", len(summaries))
     st.sidebar.metric("Total Tickets", total_tickets)
     st.sidebar.metric("Reports Generated", len(summaries))
+    processing_time = st.session_state.get("processing_time_seconds")
+    if processing_time is not None:
+        st.sidebar.metric("Last Run Time", f"{processing_time:.1f} sec")
 
     st.sidebar.divider()
     st.sidebar.subheader("Upcoming Features")
@@ -129,6 +245,8 @@ def _render_sidebar(summaries: list[dict[str, Any]]) -> None:
     st.sidebar.write("Reminder Agent")
     st.sidebar.write("Governance Trend Analysis")
     st.sidebar.write("Automated Follow-up Agent")
+
+    return summaries, email_drafts
 
 
 def _render_header() -> None:
@@ -184,11 +302,11 @@ def _render_dashboard(summaries: list[dict[str, Any]], email_drafts: list[EmailD
 
     st.subheader("Manager Overview")
     df = _summary_dataframe(summaries)
-    st.dataframe(df, use_container_width=True, hide_index=True)
+    st.dataframe(df, width="stretch", hide_index=True)
 
     st.subheader("Risk Visualization")
     risk_df = df[["service_manager", "ticket_count", "avg_aging", "risk_level"]].copy()
-    st.dataframe(risk_df.style.apply(_style_risk, axis=1), use_container_width=True, hide_index=True)
+    st.dataframe(risk_df.style.apply(_style_risk, axis=1), width="stretch", hide_index=True)
 
     _render_executive_summary(summaries)
 
@@ -332,7 +450,7 @@ def render_app() -> None:
     summaries = st.session_state.get("manager_summaries", [])
     email_drafts = st.session_state.get("email_drafts", [])
 
-    _render_sidebar(summaries)
+    summaries, email_drafts = _render_sidebar(summaries, email_drafts)
     _render_header()
 
     if not summaries:

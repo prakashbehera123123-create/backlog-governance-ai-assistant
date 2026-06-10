@@ -1,10 +1,10 @@
-from backlog_governance_ai.email_generator import generate_email
-from backlog_governance_ai.process_excel import generate_manager_reports
+from email_generator import generate_email
+from process_excel import generate_manager_reports
 
 
 def main() -> None:
     """Run the Excel-to-summary-to-email flow for the first Service Manager."""
-    file_path = "Book2.xlsx"
+    file_path = "input/Book2.xlsx"
 
     # Step 1: Use the completed analysis layer to create manager summaries.
     manager_summaries = generate_manager_reports(file_path)
